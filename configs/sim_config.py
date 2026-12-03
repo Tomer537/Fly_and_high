@@ -1,10 +1,14 @@
+import os
 from dataclasses import dataclass
 
 
 @dataclass
 class SimConfig:
     # Пути
-    brain_path: str = "data/processed/banc_v888_brain.pt"
+    brain_path: str = os.environ.get(
+        "FLY_AND_HIGH_BRAIN_PATH",
+        "data/processed/banc_v888_brain_official.pt",
+    )
     device: str | None = None
 
     # Шаг времени (0.15 мс — полностью устойчивые контакты без прыжков)
@@ -50,3 +54,7 @@ class SimConfig:
     steering_gain: float = 14.0
     max_delta_rad: float = 0.68
     warmup_steps: int = 150
+
+    @property
+    def render_every(self) -> int:
+        return max(1, round(1.0 / (self.target_fps * self.physics_dt)))

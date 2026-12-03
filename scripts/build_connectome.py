@@ -1,126 +1,481 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
 import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.ipc as ipc
 import torch
 
-os.makedirs("data/processed", exist_ok=True)
 
-print("1. Загружаем таблицы BANC v888...")
-neurons = pd.read_csv("data/raw/neurons.csv", compression="gzip", low_memory=False)
-conns = pd.read_csv("data/raw/connections_princeton.csv", compression="gzip", low_memory=False)
+ROOT = Path(__file__).resolve().parents[1]
 
-invalid_classes = {"glia", "trachea", "not_a_neuron"}
-neurons = neurons[~neurons["Super Class"].isin(invalid_classes)].reset_index(drop=True)
+DATA_DIR = ROOT / "data" / "source_banc_v888"
+META_FILE = DATA_DIR / "banc_888_meta.feather"
+EDGES_FILE = DATA_DIR / "banc_888_edgelist_simple_v2.feather"
 
-neurons["idx"] = np.arange(len(neurons), dtype=np.int64)
-id_to_idx = dict(zip(neurons["Root ID"], neurons["idx"]))
-num_neurons = len(neurons)
-print(f"Активных нейронов в графе: {num_neurons:,}")
+DEFAULT_OUTPUT = ROOT / "data" / "processed" / "banc_v888_brain_official.pt"
 
-nt_series = neurons["Verified NT type"].fillna(neurons["Predicted NT type"]).fillna("unknown").str.lower()
+EXCLUDED_CLASSES = {"glia", "trachea", "not_a_neuron"}
 
-def get_nt_sign(nt_str: str) -> float:
-    primary = nt_str.split(",")[0].strip()
+LEG_MAP = {
+    "front_leg": "F",
+    "middle_leg": "M",
+    "hind_leg": "H",
+}
+
+SIDE_MAP = {
+    "left": "L",
+    "right": "R",
+}
+
+
+def clean_text(value):
+    if value is None or pd.isna(value):
+        return None
+
+    value = str(value).strip()
+
+    if not value or value.lower() == "nan":
+        return None
+
+    return value
+
+
+def neurotransmitter_sign(value):
+    value = clean_text(value)
+
+    if value is None:
+        return 0.0
+
+    primary = value.split(",")[0].strip().lower()
+
     if primary in {"ach", "acetylcholine"}:
         return 1.0
-    if primary in {"gaba", "glut", "glutamate", "glycine", "hist", "histamine"}:
+
+    if primary in {
+        "gaba",
+        "glut",
+        "glutamate",
+        "glycine",
+        "hist",
+        "histamine",
+    }:
         return -1.0
+
     return 0.0
 
-nt_signs = np.array([get_nt_sign(s) for s in nt_series], dtype=np.float32)
 
-print("2. Строим разреженную матрицу синаптических весов W...")
-pre_idx = conns["pre_root_id"].map(id_to_idx)
-post_idx = conns["post_root_id"].map(id_to_idx)
-valid_mask = pre_idx.notna() & post_idx.notna()
+def build_groups(neurons: pd.DataFrame):
+    motor_groups = {}
+    sensory_groups = {}
+    dn_by_type = {}
+    dn_by_side = {}
 
-pre_arr = pre_idx[valid_mask].astype(np.int64).to_numpy()
-post_arr = post_idx[valid_mask].astype(np.int64).to_numpy()
-syn_counts = conns.loc[valid_mask, "syn_count"].astype(np.float32).to_numpy()
+    motor_mask = (
+        neurons["super_class"].eq("motor")
+        & neurons["body_part_effector"].isin(LEG_MAP)
+        & neurons["side"].isin(SIDE_MAP)
+    )
 
-weights = syn_counts * nt_signs[pre_arr]
-nz = weights != 0
-indices = torch.tensor(np.vstack([post_arr[nz], pre_arr[nz]]), dtype=torch.long)
-values = torch.tensor(weights[nz], dtype=torch.float32)
+    motor_rows = neurons.loc[
+        motor_mask,
+        [
+            "_idx",
+            "side",
+            "body_part_effector",
+            "cell_function",
+            "cell_function_detailed",
+        ],
+    ]
 
-W = torch.sparse_coo_tensor(indices, values, size=(num_neurons, num_neurons)).coalesce()
-print(f"Ненулевых синаптических связей в матрице W: {W._nnz():,}")
+    for idx, side, body_part, function, detailed in motor_rows.itertuples(
+        index=False, name=None
+    ):
+        function = clean_text(function)
+        detailed = clean_text(detailed)
 
-print("3. Извлекаем популяции мотонейронов, проприоцепторов, фоторецепторов и DN...")
-leg_map = {"front_leg": "F", "middle_leg": "M", "hind_leg": "H"}
-side_map = {"left": "L", "right": "R"}
+        # Preserve the naming convention used by brain_to_body.py.
+        if function == "jump_escape" and detailed:
+            label = f"{detailed},{function}"
+        elif function and detailed:
+            label = f"{function},{detailed}"
+        else:
+            label = function or detailed
 
-# А. Мотонейроны ног
-motor_groups = {}
-leg_motors = neurons[
-    (neurons["Super Class"] == "motor") &
-    (neurons["Body Part"].isin(leg_map.keys())) &
-    (neurons["Soma side"].isin(side_map.keys()))
-]
-for _, row in leg_motors.iterrows():
-    leg_code = f"{side_map[row['Soma side']]}{leg_map[row['Body Part']]}"
-    key = f"{leg_code}:{row['Function']}"
-    motor_groups.setdefault(key, []).append(int(row["idx"]))
+        if not label:
+            continue
 
-# Б. Проприоцепция ног
-sensory_groups = {}
-leg_sensors = neurons[
-    (neurons["Body Part"].isin(leg_map.keys())) &
-    (neurons["Soma side"].isin(side_map.keys())) &
-    (neurons["Function"].astype(str).str.contains("proprioception", na=False))
-]
-for _, row in leg_sensors.iterrows():
-    leg_code = f"{side_map[row['Soma side']]}{leg_map[row['Body Part']]}"
-    func = str(row["Function"])
-    if "mechanical_strain" in func:
-        modality = "strain"
-    elif "direction" in func:
-        modality = "velocity"
-    else:
-        modality = "angle"
-    sensory_groups.setdefault(f"{leg_code}:{modality}", []).append(int(row["idx"]))
+        leg = f"{SIDE_MAP[side]}{LEG_MAP[body_part]}"
+        key = f"{leg}:{label}"
 
-# В. Фоторецепторы сетчатки (левый и правый глаз)
-retina_neurons = neurons[
-    (neurons["Class"] == "photoreceptor_neuron") &
-    (neurons["Soma side"].isin(side_map.keys()))
-]
-for _, row in retina_neurons.iterrows():
-    side = side_map[row["Soma side"]]
-    sensory_groups.setdefault(f"{side}:retina", []).append(int(row["idx"]))
+        motor_groups.setdefault(key, []).append(int(idx))
 
-olf_neurons = neurons[
-    (neurons["Class"] == "olfactory_receptor_neuron") &
-    (neurons["Soma side"].isin(side_map.keys()))
-]
-for _, row in olf_neurons.iterrows():
-    side = side_map[row["Soma side"]]
-    sensory_groups.setdefault(f"{side}:olfactory", []).append(int(row["idx"]))
+    # Leg proprioceptors
+    sensory_mask = (
+        neurons["cell_function"].eq("proprioception")
+        & neurons["body_part_sensory"].isin(LEG_MAP)
+        & neurons["side"].isin(SIDE_MAP)
+    )
 
-# Г. Нисходящие нейроны (общие и разделённые по сторонам L:/R: для руления)
-dn_neurons = neurons[neurons["Super Class"] == "descending"]
-dn_by_type = {}
-dn_by_side = {}
-for _, row in dn_neurons.iterrows():
-    ctype = str(row["Primary Cell Type"])
-    if not ctype or ctype == "nan":
-        continue
-    idx_val = int(row["idx"])
-    dn_by_type.setdefault(ctype, []).append(idx_val)
-    s_raw = str(row["Soma side"]).lower()
-    if s_raw in side_map:
-        dn_by_side.setdefault(f"{side_map[s_raw]}:{ctype}", []).append(idx_val)
+    sensory_rows = neurons.loc[
+        sensory_mask,
+        [
+            "_idx",
+            "side",
+            "body_part_sensory",
+            "cell_function_detailed",
+        ],
+    ]
 
-payload = {
-    "W": W,
-    "num_neurons": num_neurons,
-    "motor_groups": motor_groups,
-    "sensory_groups": sensory_groups,
-    "dn_by_type": dn_by_type,
-    "dn_by_side": dn_by_side,
-}
-torch.save(payload, "data/processed/banc_v888_brain.pt")
+    for idx, side, body_part, detailed in sensory_rows.itertuples(
+        index=False, name=None
+    ):
+        detailed = clean_text(detailed)
 
-print(f"Фоторецепторы: L={len(sensory_groups.get('L:retina', []))}, R={len(sensory_groups.get('R:retina', []))}")
-print(f"Рулевые DN (пример): L:DNa01={len(dn_by_side.get('L:DNa01', []))}, R:DNa01={len(dn_by_side.get('R:DNa01', []))}, L:DNa02={len(dn_by_side.get('L:DNa02', []))}, R:DNa02={len(dn_by_side.get('R:DNa02', []))}")
-print("Файл успешно обновлён: data/processed/banc_v888_brain.pt")
+        if detailed and "mechanical_strain" in detailed:
+            modality = "strain"
+        elif detailed and "direction" in detailed:
+            modality = "velocity"
+        else:
+            modality = "angle"
+
+        leg = f"{SIDE_MAP[side]}{LEG_MAP[body_part]}"
+        key = f"{leg}:{modality}"
+
+        sensory_groups.setdefault(key, []).append(int(idx))
+
+    # Photoreceptors
+    retina = neurons[
+        neurons["cell_class"].eq("photoreceptor_neuron")
+        & neurons["side"].isin(SIDE_MAP)
+    ]
+
+    for idx, side in retina[["_idx", "side"]].itertuples(
+        index=False, name=None
+    ):
+        key = f"{SIDE_MAP[side]}:retina"
+        sensory_groups.setdefault(key, []).append(int(idx))
+
+    # Olfactory receptor neurons
+    olfactory = neurons[
+        neurons["cell_class"].eq("olfactory_receptor_neuron")
+        & neurons["side"].isin(SIDE_MAP)
+    ]
+
+    for idx, side in olfactory[["_idx", "side"]].itertuples(
+        index=False, name=None
+    ):
+        key = f"{SIDE_MAP[side]}:olfactory"
+        sensory_groups.setdefault(key, []).append(int(idx))
+
+    # Descending neurons
+    descending = neurons[
+        neurons["super_class"].eq("descending")
+    ]
+
+    for idx, cell_type, side in descending[
+        ["_idx", "cell_type", "side"]
+    ].itertuples(index=False, name=None):
+        cell_type = clean_text(cell_type)
+
+        if not cell_type:
+            continue
+
+        idx = int(idx)
+        dn_by_type.setdefault(cell_type, []).append(idx)
+
+        if side in SIDE_MAP:
+            key = f"{SIDE_MAP[side]}:{cell_type}"
+            dn_by_side.setdefault(key, []).append(idx)
+
+    return {
+        "motor_groups": motor_groups,
+        "sensory_groups": sensory_groups,
+        "dn_by_type": dn_by_type,
+        "dn_by_side": dn_by_side,
+    }
+
+
+def build_connectome(
+    metadata_path: Path,
+    edges_path: Path,
+    output_path: Path,
+    batch_size: int,
+    force: bool,
+):
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Missing metadata: {metadata_path}")
+
+    if not edges_path.is_file():
+        raise FileNotFoundError(f"Missing edgelist: {edges_path}")
+
+    if output_path.exists() and not force:
+        raise FileExistsError(
+            f"{output_path} already exists. "
+            "Choose another --output path or pass --force."
+        )
+
+    print("[1/5] Loading official BANC v888 metadata...")
+
+    metadata_columns = [
+        "banc_888_id",
+        "super_class",
+        "side",
+        "cell_class",
+        "cell_function",
+        "cell_function_detailed",
+        "body_part_sensory",
+        "body_part_effector",
+        "neurotransmitter_verified",
+        "neurotransmitter_predicted",
+        "cell_type",
+    ]
+
+    metadata = pd.read_feather(
+        metadata_path,
+        columns=metadata_columns,
+    )
+
+    metadata = metadata[
+        ~metadata["super_class"].isin(EXCLUDED_CLASSES)
+    ].copy()
+
+    neuron_ids = pd.to_numeric(
+        metadata["banc_888_id"],
+        errors="raise",
+    ).to_numpy(dtype=np.int64)
+
+    if len(np.unique(neuron_ids)) != len(neuron_ids):
+        raise ValueError("Duplicate banc_888_id values in metadata.")
+
+    # Stable, deterministic indices: sort neurons by their official ID.
+    order = np.argsort(neuron_ids, kind="stable")
+    metadata = metadata.iloc[order].reset_index(drop=True)
+    neuron_ids = neuron_ids[order]
+
+    num_neurons = len(neuron_ids)
+    metadata["_idx"] = np.arange(num_neurons, dtype=np.int64)
+
+    print(f"       Active neurons: {num_neurons:,}")
+
+    print("[2/5] Building neuron populations...")
+
+    groups = build_groups(metadata)
+
+    motor_count = sum(map(len, groups["motor_groups"].values()))
+    sensory_count = sum(map(len, groups["sensory_groups"].values()))
+    dn_count = sum(map(len, groups["dn_by_type"].values()))
+
+    retina_left = len(groups["sensory_groups"].get("L:retina", []))
+    retina_right = len(groups["sensory_groups"].get("R:retina", []))
+
+    print(f"       Leg motor neurons: {motor_count:,}")
+    print(f"       Leg sensory neurons: {sensory_count:,}")
+    print(f"       Descending neurons: {dn_count:,}")
+    print(f"       Retina L/R: {retina_left:,}/{retina_right:,}")
+
+    print("[3/5] Preparing neurotransmitter signs...")
+
+    verified = metadata["neurotransmitter_verified"].tolist()
+    predicted = metadata["neurotransmitter_predicted"].tolist()
+
+    nt_signs = np.fromiter(
+        (
+            neurotransmitter_sign(v if clean_text(v) else p)
+            for v, p in zip(verified, predicted)
+        ),
+        dtype=np.float32,
+        count=num_neurons,
+    )
+
+    print("[4/5] Reading official v2 edgelist in batches...")
+
+    row_parts = []
+    col_parts = []
+    value_parts = []
+
+    valid_edges_total = 0
+    nonzero_edges_total = 0
+    processed_total = 0
+
+    with pa.memory_map(str(edges_path), "r") as source:
+        reader = ipc.open_file(source)
+
+        pre_column = reader.schema.get_field_index("pre")
+        post_column = reader.schema.get_field_index("post")
+        count_column = reader.schema.get_field_index("count")
+
+        if min(pre_column, post_column, count_column) < 0:
+            raise ValueError("Edgelist must contain pre, post and count.")
+
+        for batch_number in range(reader.num_record_batches):
+            record_batch = reader.get_batch(batch_number)
+
+            for start in range(0, record_batch.num_rows, batch_size):
+                piece = record_batch.slice(
+                    start,
+                    min(batch_size, record_batch.num_rows - start),
+                )
+
+                pre = np.asarray(
+                    piece.column(pre_column).to_numpy(
+                        zero_copy_only=False
+                    ),
+                    dtype=np.int64,
+                )
+
+                post = np.asarray(
+                    piece.column(post_column).to_numpy(
+                        zero_copy_only=False
+                    ),
+                    dtype=np.int64,
+                )
+
+                counts = np.asarray(
+                    piece.column(count_column).to_numpy(
+                        zero_copy_only=False
+                    ),
+                    dtype=np.float32,
+                )
+
+                pre_idx = np.searchsorted(neuron_ids, pre)
+                post_idx = np.searchsorted(neuron_ids, post)
+
+                safe_pre = np.minimum(pre_idx, num_neurons - 1)
+                safe_post = np.minimum(post_idx, num_neurons - 1)
+
+                valid = (
+                    (pre_idx < num_neurons)
+                    & (post_idx < num_neurons)
+                    & (neuron_ids[safe_pre] == pre)
+                    & (neuron_ids[safe_post] == post)
+                )
+
+                valid_edges_total += int(valid.sum())
+
+                source_idx = pre_idx[valid]
+                target_idx = post_idx[valid]
+
+                weights = counts[valid] * nt_signs[source_idx]
+
+                keep = weights != 0
+
+                if np.any(keep):
+                    row_parts.append(
+                        target_idx[keep].astype(np.int64, copy=False)
+                    )
+                    col_parts.append(
+                        source_idx[keep].astype(np.int64, copy=False)
+                    )
+                    value_parts.append(
+                        weights[keep].astype(np.float32, copy=False)
+                    )
+
+                    nonzero_edges_total += int(keep.sum())
+
+                processed_total += piece.num_rows
+
+                if processed_total % 2_000_000 < piece.num_rows:
+                    print(f"       Processed {processed_total:,} edges...")
+
+    if not value_parts:
+        raise RuntimeError("No non-zero synaptic weights were generated.")
+
+    print(f"       Edges matching selected neurons: {valid_edges_total:,}")
+    print(f"       Edges with known signed NT weights: {nonzero_edges_total:,}")
+
+    print("[5/5] Constructing sparse COO matrix...")
+
+    rows = np.concatenate(row_parts)
+    columns = np.concatenate(col_parts)
+    values = np.concatenate(value_parts)
+
+    indices = torch.from_numpy(
+        np.stack((rows, columns), axis=0)
+    )
+
+    weights = torch.from_numpy(values)
+
+    W = torch.sparse_coo_tensor(
+        indices,
+        weights,
+        size=(num_neurons, num_neurons),
+    ).coalesce()
+
+    payload = {
+        "W": W,
+        "num_neurons": num_neurons,
+        **groups,
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_path = output_path.with_name(
+        output_path.name + ".tmp"
+    )
+
+    try:
+        torch.save(payload, temporary_path)
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+    print()
+    print("==========================================")
+    print("BANC v888 CONNECTOME BUILD COMPLETED")
+    print("==========================================")
+    print(f"Neurons: {num_neurons:,}")
+    print(f"Non-zero matrix entries: {W._nnz():,}")
+    print(f"Matrix shape: {tuple(W.shape)}")
+    print(f"Matrix dtype: {W.dtype}")
+    print(f"Output: {output_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Build a PyTorch BANC v888 connectome."
+    )
+
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help="Output .pt file.",
+    )
+
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=500_000,
+        help="Number of edgelist rows processed at a time.",
+    )
+
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow replacing an existing output file.",
+    )
+
+    args = parser.parse_args()
+
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be positive.")
+
+    build_connectome(
+        metadata_path=META_FILE,
+        edges_path=EDGES_FILE,
+        output_path=args.output.resolve(),
+        batch_size=args.batch_size,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()

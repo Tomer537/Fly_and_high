@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+VENV_PYTHON="$ROOT_DIR/.venv/bin/python"
+
+echo "=========================================="
+echo "           FLY AND HIGH SETUP"
+echo "=========================================="
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "[ERROR] Only Linux is currently supported."
+    exit 1
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "[ERROR] Install curl using your package manager."
+    exit 1
+fi
+
+# Install UV if necessary.
+if ! command -v uv >/dev/null 2>&1; then
+    echo "[SETUP] Installing UV..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+
+    export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "[ERROR] UV could not be found."
+    exit 1
+fi
+
+uv --version
+
+# Install managed Python.
+echo "[SETUP] Preparing Python 3.12..."
+uv python install 3.12
+
+# Create .venv if missing.
+if [[ ! -x "$VENV_PYTHON" ]]; then
+    uv venv --python 3.12 .venv
+else
+    PYTHON_VERSION="$("$VENV_PYTHON" -c \
+        'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+
+    if [[ "$PYTHON_VERSION" != "3.12" ]]; then
+        echo "[ERROR] Existing .venv uses Python $PYTHON_VERSION."
+        echo "Recreate .venv with Python 3.12 before continuing."
+        exit 1
+    fi
+fi
+
+# Install dependencies and automatically choose CUDA or CPU PyTorch.
+echo "[SETUP] Installing dependencies..."
+
+uv pip install \
+    --python "$VENV_PYTHON" \
+    --torch-backend=auto \
+    -r requirements.txt
+
+echo "[SETUP] Checking dependencies..."
+uv pip check --python "$VENV_PYTHON"
+
+echo "[SETUP] Running installation tests..."
+"$VENV_PYTHON" scripts/test_install.py
+
+echo
+echo "=========================================="
+echo "        INSTALLATION SUCCESSFUL"
+echo "=========================================="
+
+echo
+echo "Next commands:"
+echo "  ./scripts/download_banc.sh"
+echo "  .venv/bin/python scripts/build_connectome.py"
+echo "  .venv/bin/python main.py"

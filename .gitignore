@@ -21,3 +21,23 @@ models/*
 
 # Системный мусор
 .DS_Store
+
+# Generated neural connectomes
+*.pt
+*.pth
+*.ckpt
+
+# Downloaded BANC datasets
+data/source_banc_v888/
+
+# Runtime logs
+*.log
+MUJOCO_LOG.TXT
+
+# Temporary and backup files
+*.tmp
+*.backup
+*.bak
+
+# UV cache
+.uv_cache/

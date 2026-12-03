@@ -1,21 +1,33 @@
 import pandas as pd
+from pathlib import Path
 
-neurons_path = "data/raw/neurons.csv"
-conns_path = "data/raw/connections_princeton.csv"
+folder = Path("data/source_banc_v888")
 
-# Читаем с учетом gzip-сжатия
-neurons = pd.read_csv(neurons_path, compression="gzip", low_memory=False)
-conns = pd.read_csv(conns_path, compression="gzip", low_memory=False)
+meta_path = folder / "banc_888_meta.feather"
+edges_path = folder / "banc_888_edgelist_simple_v2.feather"
 
-print(f"Всего нейронов в BANC v888: {len(neurons):,}")
-print(f"Всего пар связей:          {len(conns):,}")
-print(f"Всего синапсов (сумма):    {conns['syn_count'].sum():,}" if "syn_count" in conns.columns else "")
+for path in [meta_path, edges_path]:
+    if not path.is_file():
+        raise FileNotFoundError(path)
 
-print("\nКолонки в neurons.csv:", list(neurons.columns))
-print("Колонки в connections_princeton.csv:", list(conns.columns))
+meta = pd.read_feather(meta_path)
+edges = pd.read_feather(edges_path)
 
-# Смотрим распределение по суперклассам (сенсорные, моторные, нисходящие и т.д.)
-for col in ["super_class", "class", "cell_class", "region", "flow"]:
-    if col in neurons.columns:
-        print(f"\nРаспределение по '{col}':")
-        print(neurons[col].value_counts(dropna=False).head(15))
+print("BANC v888")
+print("=" * 55)
+
+print("Metadata neurons:", f"{len(meta):,}")
+print("Unique neuron IDs:", f"{meta['banc_888_id'].nunique():,}")
+
+print("\nSuperclasses:")
+print(meta["super_class"].value_counts(dropna=False).to_string())
+
+print("\nConnectivity:")
+print("Edges:", f"{len(edges):,}")
+print("Unique presynaptic neurons:", f"{edges['pre'].nunique():,}")
+print("Unique postsynaptic neurons:", f"{edges['post'].nunique():,}")
+print("Total synapse count:", f"{edges['count'].sum():,}")
+
+print("\nData columns:")
+print("Metadata:", list(meta.columns))
+print("Edges:", list(edges.columns))

@@ -14,7 +14,7 @@ class BANCBrainSimulator:
         )
         print(f"[Brain] Загрузка коннектома BANC v888 на {self.device}...")
 
-        data = torch.load(cfg.brain_path, map_location="cpu", weights_only=False)
+        data = torch.load(cfg.brain_path, map_location="cpu", weights_only=True)
         self.num_neurons: int = data["num_neurons"]
         self.motor_groups: dict = data["motor_groups"]
         self.sensory_groups: dict = data["sensory_groups"]

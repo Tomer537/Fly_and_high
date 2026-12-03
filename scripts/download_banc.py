@@ -1,8 +1,12 @@
-from caveclient import CAVEclient
+#!/usr/bin/env python3
 
-# Токен подхватится автоматически из ~/.cloudvolume/secrets/
-client = CAVEclient("brain_and_nerve_cord")
-client.materialize.version = 888
+import subprocess
+import sys
+from pathlib import Path
 
-print("Успешно подключено! Доступные таблицы в BANC v888:")
-print(client.materialize.get_tables())
+script = Path(__file__).with_name("download_banc.sh")
+
+subprocess.run(
+    ["bash", str(script), *sys.argv[1:]],
+    check=True,
+)
