@@ -1,8 +1,0 @@
-WARNING Thu Dec  3 19:42:12 2026: OpenGL error 0x502 in or before mjr_makeContext
-
-WARNING Thu Dec  3 19:52:19 2026: OpenGL error 0x502 in or before mjr_makeContext
-
-WARNING Thu Dec  3 19:55:39 2026: OpenGL error 0x502 in or before mjr_makeContext
-
-WARNING Thu Dec  3 19:56:51 2026: Nan, Inf or huge value in QACC at DOF 1. The simulation is unstable. Time = 72.5276.
-
