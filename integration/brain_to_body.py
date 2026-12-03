@@ -32,10 +32,17 @@ class BrainToBodyDecoder:
 
         # Дифференциальное руление от левых и правых рулевых DN (DNa01 / DNa02)
         # Если активнее правые DNa — укорачиваем шаг правой стороны и удлиняем левой (поворот вправо/от препятствия)
+        raw_diff = self.brain.right_steer_rate - self.brain.left_steer_rate
+        if not hasattr(self, "steer_bias"):
+            self.steer_bias = raw_diff
+        else:
+            # Медленная адаптация базового баланса (~5 секунд)
+            self.steer_bias = 0.9995 * self.steer_bias + 0.0005 * raw_diff
+            
         steer_diff = float(np.clip(
-            (self.brain.right_steer_rate - self.brain.left_steer_rate) * cfg.steering_gain,
-            -0.45,
-            0.45,
+            (raw_diff - self.steer_bias) * cfg.steering_gain,
+            -0.50,
+            0.50,
         ))
         left_gain = 1.0 + steer_diff
         right_gain = 1.0 - steer_diff

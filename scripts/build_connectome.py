@@ -89,6 +89,14 @@ for _, row in retina_neurons.iterrows():
     side = side_map[row["Soma side"]]
     sensory_groups.setdefault(f"{side}:retina", []).append(int(row["idx"]))
 
+olf_neurons = neurons[
+    (neurons["Class"] == "olfactory_receptor_neuron") &
+    (neurons["Soma side"].isin(side_map.keys()))
+]
+for _, row in olf_neurons.iterrows():
+    side = side_map[row["Soma side"]]
+    sensory_groups.setdefault(f"{side}:olfactory", []).append(int(row["idx"]))
+
 # Г. Нисходящие нейроны (общие и разделённые по сторонам L:/R: для руления)
 dn_neurons = neurons[neurons["Super Class"] == "descending"]
 dn_by_type = {}

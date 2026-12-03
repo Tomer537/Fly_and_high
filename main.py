@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import mujoco.viewer
 
@@ -16,6 +17,7 @@ def main():
 
     body = FlyBody(kp=cfg.kp_actuator)
     env = FlyWorld(body)
+    env.sim.mj_model.opt.timestep = cfg.physics_dt
 
     brain = BANCBrainSimulator(cfg, dt=env.dt)
     proprio = ProprioceptionSensor(body)
@@ -24,11 +26,10 @@ def main():
     decoder = BrainToBodyDecoder(brain, body.actuated_dof_objs, body.neutral_action)
 
     walking_dns = [k for k in brain.dn_by_type.keys() if k.startswith(cfg.dn_prefixes)]
-    print(f"[System] Суставы: {len(decoder.dof_mapping)}/42 | Фоторецепторы: L={len(brain.sensory_groups.get('L:retina', []))}, R={len(brain.sensory_groups.get('R:retina', []))}")
+    print(f"[System] Шаг физики dt={env.dt*1000:.2f} мс | Цель: 1.0x Real-Time ({cfg.target_fps:.0f} FPS)")
 
     try:
         env.warmup(cfg.warmup_steps)
-        print("[System] Запуск интерактивного окна MuJoCo со зрением...")
 
         with mujoco.viewer.launch_passive(env.sim.mj_model, env.sim.mj_data) as viewer:
             viewer.cam.lookat[:] = env.sim.mj_data.xpos[body.thorax_id]
@@ -38,10 +39,16 @@ def main():
 
             step = 0
             vis_lr = (0.0, 0.0)
+            frame_interval = 1.0 / cfg.target_fps
+            t_start = time.perf_counter()
+            t_last_frame = t_start
+            t_last_log = t_start
+            sim_time_last_log = 0.0
+
             while viewer.is_running():
-                # 1. Считываем проприоцепцию и (каждые 5 шагов для скорости) зрение глаз
+                # 1. Проприоцепция на каждом шаге, зрение — раз в 20 мс (50 Гц)
                 leg_angles, leg_vels, leg_loads = proprio.read(env.sim)
-                if step % 5 == 0:
+                if step % cfg.vision_every == 0:
                     vis_lr = vision.read(env.sim)
 
                 active_dns = walking_dns if step > cfg.dn_start_step else None
@@ -53,26 +60,42 @@ def main():
                     dn_drive_types=active_dns,
                 )
 
-                # 2. Шаг мозга BANC v888 (зрение -> зрительная доля -> DN -> VNC -> мотонейроны)
+                # 2. Шаг мозга BANC v888
                 for _ in range(cfg.brain_substeps):
                     brain.step(I_ext)
 
                 # 3. Моторика и физика
-                target_action, deltas = decoder.decode(leg_loads=leg_loads)
+                target_action, _ = decoder.decode(leg_loads=leg_loads)
                 env.step(target_action)
 
-                if step % cfg.render_every == 0:
+                now = time.perf_counter()
+                sim_time = (step + 1) * env.dt
+
+                # Если симуляция обгоняет реальное время — выравниваем до 1.0x RT
+                if cfg.realtime_cap:
+                    ahead = sim_time - (now - t_start)
+                    if ahead > 0.001:
+                        time.sleep(ahead)
+                        now = time.perf_counter()
+
+                # Отрисовка строго 60 кадров/сек по реальным часам
+                if (now - t_last_frame) >= frame_interval:
                     viewer.cam.lookat[:] = env.sim.mj_data.xpos[body.thorax_id]
                     viewer.sync()
+                    t_last_frame = now
 
-                if step % 500 == 0:
+                # Лог раз в 1.0 секунду реального времени
+                if (now - t_last_log) >= 1.0:
+                    rt_factor = (sim_time - sim_time_last_log) / (now - t_last_log)
                     pos = env.sim.mj_data.xpos[body.thorax_id]
                     print(
-                        f"Шаг {step:05d} | Спайков: {int(brain.spikes.sum().item()):4d} | "
+                        f"t={sim_time:5.2f}s | Скорость: {rt_factor:4.2f}x RT | "
+                        f"Спайков: {int(brain.spikes.sum().item()):4d} | "
                         f"Глаза L/R: {vis_lr[0]:.2f}/{vis_lr[1]:.2f} | "
-                        f"DNa L/R: {brain.left_steer_rate:.3f}/{brain.right_steer_rate:.3f} | "
                         f"Позиция: [{pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:+.2f}]"
                     )
+                    t_last_log = now
+                    sim_time_last_log = sim_time
 
                 step += 1
     finally:

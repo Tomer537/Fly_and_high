@@ -35,6 +35,7 @@ class FlyWorld:
             bodysegs_with_ground_contact=ContactBodiesPreset.LEGS_THORAX_ABDOMEN_HEAD,
         )
         self.sim = Simulation(self.world)
+        self.sim = Simulation(self.world)
         self.sim.mj_model.vis.map.force = 1e-8
         self.body.bind_simulation(self.sim)
 
