@@ -29,7 +29,6 @@ class FlyBody:
 
         actuated = self.skeleton.get_actuated_dofs_from_preset(ActuatedDOFPreset.LEGS_ACTIVE_ONLY)
         self.fly.add_actuators(actuated, actuator_type="position", kp=kp, neutral_input=self.neutral_pose)
-        self.fly.add_vision()
         #self.fly.colorize()
         self.fly.colorize()
 

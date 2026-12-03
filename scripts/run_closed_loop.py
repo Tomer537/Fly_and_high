@@ -1,7 +1,6 @@
 import time
 import numpy as np
 import mujoco
-import mujoco.viewer
 import torch
 from flygym import Simulation
 from flygym.anatomy import (
@@ -18,14 +17,14 @@ from flygym.utils.math import Rotation3D
 
 class BANCBrainSimulator:
     """
-    Симулятор спайковой нейросети коннектома BANC v888 (LIF) на GPU/CPU.
+    Быстрый симулятор спайковой нейросети коннектома BANC v888 (LIF) на GPU/CPU.
     """
 
     def __init__(
         self,
         brain_path: str = "data/processed/banc_v888_brain.pt",
         dt: float = 1e-4,
-        w_scale: float = 1.25,
+        w_scale: float = 0.35,
         device: str | None = None,
     ):
         self.device = torch.device(
@@ -39,6 +38,7 @@ class BANCBrainSimulator:
         self.sensory_groups: dict = data["sensory_groups"]
         self.dn_by_type: dict = data["dn_by_type"]
 
+        # Конвертируем COO -> CSR для сверхбыстрого умножения W @ spikes
         W_coo = data["W"].coalesce()
         W_scaled = torch.sparse_coo_tensor(
             W_coo.indices(),
@@ -47,19 +47,22 @@ class BANCBrainSimulator:
         ).coalesce()
         self.W = W_scaled.to_sparse_csr().to(self.device)
 
+        # Биофизические параметры LIF (калибровка под коннектом дрозофилы)
         self.dt = dt
-        self.v_rest = -52.0
-        self.v_thresh = -45.0
-        self.v_reset = -52.0
-        self.tau_m = 0.020
-        self.tau_syn = 0.005
-        self.t_refrac = 0.0020
+        self.v_rest = -52.0       # мВ (потенциал покоя)
+        self.v_thresh = -45.0     # мВ (порог генерации спайка)
+        self.v_reset = -52.0      # мВ (сброс после спайка)
+        self.tau_m = 0.020        # 20 мс (постоянная времени мембраны)
+        self.tau_syn = 0.005      # 5 мс (постсинаптический ток)
+        self.t_refrac = 0.0022    # 2.2 мс (рефрактерный период)
 
+        # Тензоры состояния сети
         self.v = torch.full((self.num_neurons,), self.v_rest, device=self.device)
         self.i_syn = torch.zeros(self.num_neurons, device=self.device)
         self.refrac = torch.zeros(self.num_neurons, device=self.device)
         self.spikes = torch.zeros(self.num_neurons, device=self.device)
 
+        # Предвычисляем тензоры индексов сенсоров и мотонейронов
         self._sensory_tensors = {
             k: torch.tensor(v, dtype=torch.long, device=self.device)
             for k, v in self.sensory_groups.items()
@@ -69,9 +72,10 @@ class BANCBrainSimulator:
             for k, v in self.motor_groups.items()
         }
 
+        # Экспоненциальный фильтр мышечной активации для каждой группы мотонейронов
         self.motor_names = sorted(self._motor_tensors.keys())
         self.motor_activation = {k: 0.0 for k in self.motor_names}
-        self.tau_muscle = 0.030
+        self.tau_muscle = 0.030  # 30 мс инерция мышц
 
     def encode_proprioception(
         self,
@@ -79,35 +83,46 @@ class BANCBrainSimulator:
         leg_vels: dict[str, np.ndarray],
         leg_loads: dict[str, float],
         dn_drive_types: list[str] | None = None,
-        dn_current: float = 320.0,
+        dn_current: float = 30.0,
     ) -> torch.Tensor:
-        I_ext = torch.randn(self.num_neurons, device=self.device) * 4.5 + 3.2
+        """
+        Формирует вектор входных токов I_ext для всех 157,789 нейронов
+        на основе сенсорной обратной связи от тела и нисходящего драйва.
+        """
+        I_ext = torch.zeros(self.num_neurons, device=self.device)
 
+        # 1. Проприоцепция 6 ног (углы, скорости, нагрузка на лапки)
         for leg in ["LF", "LM", "LH", "RF", "RM", "RH"]:
             ang_key = f"{leg}:angle"
             if ang_key in self._sensory_tensors and len(leg_angles[leg]) > 0:
                 idx = self._sensory_tensors[ang_key]
-                I_ext[idx] += float(np.mean(np.abs(leg_angles[leg]))) * 140.0
+                val = float(np.mean(np.abs(leg_angles[leg]))) * 30.0
+                I_ext[idx] += val
 
             vel_key = f"{leg}:velocity"
             if vel_key in self._sensory_tensors and len(leg_vels[leg]) > 0:
                 idx = self._sensory_tensors[vel_key]
-                I_ext[idx] += float(np.mean(np.abs(leg_vels[leg]))) * 50.0
+                val = float(np.mean(np.abs(leg_vels[leg]))) * 10.0
+                I_ext[idx] += val
 
             str_key = f"{leg}:strain"
             if str_key in self._sensory_tensors:
                 idx = self._sensory_tensors[str_key]
-                I_ext[idx] += float(np.clip(leg_loads.get(leg, 0.0), 0.0, 10.0)) * 40.0
+                val = float(np.clip(leg_loads.get(leg, 0.0), 0.0, 5.0)) * 20.0
+                I_ext[idx] += val
 
+        # 2. Нисходящий драйв из мозга (например, активация DNp09 для запуска ходьбы)
         if dn_drive_types:
             for dn_name in dn_drive_types:
                 if dn_name in self.dn_by_type:
-                    I_ext[self.dn_by_type[dn_name]] += dn_current
+                    dn_ids = self.dn_by_type[dn_name]
+                    I_ext[dn_ids] += dn_current
 
         return I_ext
 
     @torch.no_grad()
     def step(self, I_ext: torch.Tensor) -> None:
+        """Один шаг интеграции спайковой сети BANC v888."""
         syn_input = torch.mv(self.W, self.spikes)
         alpha_syn = np.exp(-self.dt / self.tau_syn)
         self.i_syn = alpha_syn * self.i_syn + syn_input
@@ -130,6 +145,10 @@ class BANCBrainSimulator:
 
 
 def build_motor_to_dof_mapping(actuated_dofs: list[str]) -> list[tuple[int, list[str], list[str]]]:
+    """
+    Сопоставляет 42 управляемых сустава NeuroMechFly 2.0 с группами
+    мотонейронов антагонистов (разгибатели vs сгибатели) из BANC v888.
+    """
     mapping = []
     for dof_idx, dof_name in enumerate(actuated_dofs):
         low = dof_name.lower()
@@ -142,7 +161,7 @@ def build_motor_to_dof_mapping(actuated_dofs: list[str]) -> list[tuple[int, list
             if "yaw" in low or "pitch" in low:
                 ext_keys = [f"{leg}:leg_motor,move_coxa_anterior"]
                 flex_keys = [f"{leg}:leg_motor,move_coxa_posterior"]
-            else:
+            else:  # roll
                 ext_keys = [f"{leg}:leg_motor,move_coxa_medial"]
                 flex_keys = [f"{leg}:leg_motor,move_coxa_posterior_lateral"]
         elif "femur" in low and "pitch" in low:
@@ -168,7 +187,7 @@ def build_motor_to_dof_mapping(actuated_dofs: list[str]) -> list[tuple[int, list
 
 
 def main():
-    # 1. Тело и мир
+    # 1. Инициализация тела NeuroMechFly 2.0
     skeleton = Skeleton(
         joint_preset=JointPreset.ALL_BIOLOGICAL,
         axis_order=AxisOrder.ROLL_PITCH_YAW,
@@ -192,122 +211,94 @@ def main():
     name = fly.name
     physics_dt = float(sim.mj_model.opt.timestep)
 
-    # Уменьшаем силу захвата мышкой в окне MuJoCo под масштаб 1-мг мухи
-    sim.mj_model.vis.map.force = 1e-8
-
     all_dofs = [str(d) for d in fly.get_jointdofs_order()]
     actuated_dofs = [str(d) for d in fly.get_actuated_jointdofs_order(ActuatorType.POSITION)]
     actuated_idx = np.array([all_dofs.index(d) for d in actuated_dofs], dtype=np.int32)
     neutral_action = sim.get_joint_angles(name)[actuated_idx].copy()
 
+    # Индексы суставов по ногам (регистронезависимый поиск)
     leg_dof_indices = {
         leg: [i for i, d in enumerate(actuated_dofs) if leg.lower() in d.lower()]
         for leg in ["LF", "LM", "LH", "RF", "RM", "RH"]
     }
+    # ID тел кончиков лапок для чтения нагрузки (регистронезависимый поиск)
     tarsus_ids = {}
-    thorax_id = 1
-    for b_id in range(sim.mj_model.nbody):
-        b_name = mujoco.mj_id2name(sim.mj_model, mujoco.mjtObj.mjOBJ_BODY, b_id)
-        if not b_name:
-            continue
-        if "thorax" in b_name.lower():
-            thorax_id = b_id
-        for leg in ["LF", "LM", "LH", "RF", "RM", "RH"]:
-            if leg.lower() in b_name.lower() and "tarsus" in b_name.lower():
+    for leg in ["LF", "LM", "LH", "RF", "RM", "RH"]:
+        for b_id in range(sim.mj_model.nbody):
+            b_name = mujoco.mj_id2name(sim.mj_model, mujoco.mjtObj.mjOBJ_BODY, b_id)
+            if b_name and leg.lower() in b_name.lower() and "tarsus" in b_name.lower():
                 tarsus_ids[leg] = b_id
 
-    # 2. Загрузка мозга BANC v888
+    # 2. Загрузка скомпилированного мозга BANC v888
     brain = BANCBrainSimulator(
         brain_path="data/processed/banc_v888_brain.pt",
         dt=physics_dt,
-        w_scale=1.25,
+        w_scale=0.35,
     )
     dof_mapping = build_motor_to_dof_mapping(actuated_dofs)
+    print(f"Связано суставов с мотонейронами BANC: {len(dof_mapping)} из {len(actuated_dofs)}")
+    print(f"Найдено сенсоров опоры лапок (tarsus): {len(tarsus_ids)} из 6")
 
-    # Собираем все доступные нисходящие нейроны ходьбы из BANC
-    target_dn_prefixes = ("DNp09", "pIP9", "DNg02", "DNb01", "P9")
-    walking_dns = [k for k in brain.dn_by_type.keys() if k.startswith(target_dn_prefixes)]
-    print("Активный пул нисходящих нейронов ходьбы:", walking_dns)
+    walking_dns = [k for k in brain.dn_by_type.keys() if "DNp09" in k or "pIP9" in k or "MDN" in k]
+    print("Найденные управляющие DN в BANC:", walking_dns)
 
     try:
-        # Прогрев физики до касания пола
+        # Прогрев физики (муха встаёт на пол)
         sim.set_actuator_inputs(name, ActuatorType.POSITION, neutral_action)
         for _ in range(250):
             sim.step()
 
-        print("\nОткрываем окно симуляции! Для выхода просто закрой окно MuJoCo.")
-        motor_gain = 6.5
-        max_delta_rad = 0.55
-        render_every = 15  # обновляем картинку каждые 15 шагов физики (~60 FPS на экране)
+        print("\nЗапускаем замкнутый цикл Мозг <-> Тело <-> Среда (2000 шагов)...")
+        t0 = time.perf_counter()
+        motor_gain = 1.5
 
-        with mujoco.viewer.launch_passive(sim.mj_model, sim.mj_data) as viewer:
-            # Наводим камеру крупным планом на муху
-            viewer.cam.lookat[:] = sim.mj_data.xpos[thorax_id]
-            viewer.cam.distance = 6.0
-            viewer.cam.elevation = -25.0
-            viewer.cam.azimuth = 135.0
+        for step in range(2000):
+            # --- ФАЗА 1: СЕНСОРИКА (Тело -> Мозг) ---
+            angles = sim.get_joint_angles(name)[actuated_idx]
+            vels = sim.get_joint_velocities(name)[actuated_idx]
 
-            step = 0
-            while viewer.is_running():
-                frame_start = time.perf_counter()
+            leg_angles = {leg: angles[idxs] - neutral_action[idxs] for leg, idxs in leg_dof_indices.items()}
+            leg_vels = {leg: vels[idxs] for leg, idxs in leg_dof_indices.items()}
+            leg_loads = {
+                leg: float(np.linalg.norm(sim.mj_data.cfrc_ext[b_id, 3:6])) * 1e5
+                for leg, b_id in tarsus_ids.items()
+            }
 
-                # 1. Сенсорика (Тело -> Мозг)
-                mujoco.mj_rnePostConstraint(sim.mj_model, sim.mj_data)
-                angles = sim.get_joint_angles(name)[actuated_idx]
-                vels = sim.get_joint_velocities(name)[actuated_idx]
+            # После 300-го шага подаём нисходящий сигнал ходьбы (DNp09)
+            active_dns = ["DNp09"] if step > 300 else None
+            I_ext = brain.encode_proprioception(
+                leg_angles, leg_vels, leg_loads,
+                dn_drive_types=active_dns,
+                dn_current=30.0,
+            )
 
-                leg_angles = {leg: angles[idxs] - neutral_action[idxs] for leg, idxs in leg_dof_indices.items()}
-                leg_vels = {leg: vels[idxs] for leg, idxs in leg_dof_indices.items()}
-                leg_loads = {
-                    leg: float(np.linalg.norm(sim.mj_data.cfrc_ext[b_id, 3:6])) * 1e6
-                    for leg, b_id in tarsus_ids.items()
-                }
+            # --- ФАЗА 2: ИНТЕГРАЦИЯ МОЗГА BANC v888 ---
+            brain.step(I_ext)
 
-                # После первых 200 шагов подаём тонический сигнал ходьбы в мозг
-                active_dns = walking_dns if step > 200 else None
-                I_ext = brain.encode_proprioception(
-                    leg_angles, leg_vels, leg_loads,
-                    dn_drive_types=active_dns,
-                    dn_current=320.0,
+            # --- ФАЗА 3: МОТОРИКА (Мозг -> Тело) ---
+            target_action = neutral_action.copy()
+            for dof_idx, ext_keys, flex_keys in dof_mapping:
+                ext_act = np.mean([brain.motor_activation.get(k, 0.0) for k in ext_keys]) if ext_keys else 0.0
+                flex_act = np.mean([brain.motor_activation.get(k, 0.0) for k in flex_keys]) if flex_keys else 0.0
+                target_action[dof_idx] += motor_gain * (ext_act - flex_act)
+
+            # --- ФАЗА 4: ФИЗИКА СРЕДЫ ---
+            sim.set_actuator_inputs(name, ActuatorType.POSITION, target_action)
+            sim.step()
+
+            if step % 250 == 0:
+                total_spikes = int(brain.spikes.sum().item())
+                active_mns = sum(1 for v in brain.motor_activation.values() if v > 0.01)
+                max_delta = float(np.max(np.abs(target_action - neutral_action)))
+                print(
+                    f"Шаг {step:04d} | Спайков в мозге: {total_spikes:5d} | "
+                    f"Активных групп MN: {active_mns:2d}/71 | Макс. сдвиг сустава: {max_delta:.4f} рад"
                 )
 
-                # 2. Шаг мозга BANC v888
-                for _ in range(2):
-                    brain.step(I_ext)
-
-                # 3. Моторика (Мозг -> Тело)
-                deltas = np.zeros_like(neutral_action)
-                for dof_idx, ext_keys, flex_keys in dof_mapping:
-                    ext_act = np.mean([brain.motor_activation.get(k, 0.0) for k in ext_keys]) if ext_keys else 0.0
-                    flex_act = np.mean([brain.motor_activation.get(k, 0.0) for k in flex_keys]) if flex_keys else 0.0
-                    deltas[dof_idx] = motor_gain * (ext_act - flex_act)
-
-                deltas = np.clip(deltas, -max_delta_rad, max_delta_rad)
-                target_action = neutral_action + deltas
-
-                # 4. Физика
-                sim.set_actuator_inputs(name, ActuatorType.POSITION, target_action)
-                sim.step()
-
-                # 5. Синхронизация окна и камеры
-                if step % render_every == 0:
-                    viewer.cam.lookat[:] = sim.mj_data.xpos[thorax_id]
-                    viewer.sync()
-
-                if step % 500 == 0:
-                    total_spikes = int(brain.spikes.sum().item())
-                    pos = sim.mj_data.xpos[thorax_id]
-                    print(
-                        f"Шаг {step:05d} | Спайков: {total_spikes:4d} | "
-                        f"Макс. сдвиг: {np.max(np.abs(deltas)):.3f} рад | "
-                        f"Позиция: [{pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:+.2f}]"
-                    )
-
-                step += 1
-
+        elapsed = time.perf_counter() - t0
+        print(f"\nЗамкнутый цикл завершён за {elapsed:.2f} с ({2000/elapsed:.1f} шагов/с).")
     finally:
         sim.close()
-        print("Окно закрыто, симуляция завершена.")
 
 
 if __name__ == "__main__":

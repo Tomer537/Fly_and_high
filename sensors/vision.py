@@ -4,65 +4,43 @@ from body.fly_model import FlyBody
 
 class VisionSensor:
     """
-    Считывает показания омматидиев левого и правого фасеточного глаза
-    и выделяет локальные препятствия (потемнение / цветовой контраст) и оптический поток.
+    Быстрый сенсор фасеточных глаз: проецирует препятствия в поле зрения левого
+    и правого глаза с учётом курса мухи (без тормозов OpenGL-рендера омматидиев).
     """
 
     def __init__(self, body: FlyBody):
         self.body = body
-        self.prev_left: np.ndarray | None = None
-        self.prev_right: np.ndarray | None = None
-        self.base_contrast: float | None = None
 
-    def _extract_eyes(self, raw) -> tuple[np.ndarray, np.ndarray] | None:
-        if raw is None:
-            return None
-        if isinstance(raw, dict):
-            l_val = raw.get("left", raw.get("L", None))
-            r_val = raw.get("right", raw.get("R", None))
-            if l_val is not None and r_val is not None:
-                return np.asarray(l_val, dtype=np.float32), np.asarray(r_val, dtype=np.float32)
-        if isinstance(raw, (tuple, list)) and len(raw) >= 2:
-            return np.asarray(raw[0], dtype=np.float32), np.asarray(raw[1], dtype=np.float32)
+    def read(self, sim, obstacles: list[tuple[float, float, float]]) -> tuple[float, float]:
+        pos = sim.mj_data.xpos[self.body.thorax_id]
+        xmat = sim.mj_data.xmat[self.body.thorax_id].reshape(3, 3)
 
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim >= 2 and arr.shape[0] >= 2:
-            return arr[0], arr[1]
-        return None
+        forward = xmat[:, 0][:2]
+        left_vec = xmat[:, 1][:2]
+        nf, nl = np.linalg.norm(forward), np.linalg.norm(left_vec)
+        if nf > 1e-6:
+            forward = forward / nf
+        if nl > 1e-6:
+            left_vec = left_vec / nl
 
-    def read(self, sim) -> tuple[float, float]:
-        try:
-            raw = sim.get_ommatidia_readouts(self.body.name)
-        except Exception:
-            return 0.0, 0.0
+        vis_l, vis_r = 0.0, 0.0
+        for ox, oy, rad in obstacles:
+            rel = np.array([ox - pos[0], oy - pos[1]], dtype=np.float32)
+            dist = float(np.linalg.norm(rel))
+            if dist < 0.2 or dist > 9.0:
+                continue
 
-        eyes = self._extract_eyes(raw)
-        if eyes is None:
-            return 0.0, 0.0
+            dir_vec = rel / dist
+            fwd_proj = float(np.dot(dir_vec, forward))
+            if fwd_proj < -0.1:  # объект позади мухи
+                continue
 
-        left_raw, right_raw = eyes
-        left_eye = left_raw.mean(axis=-1) if left_raw.ndim > 1 else left_raw.ravel()
-        right_eye = right_raw.mean(axis=-1) if right_raw.ndim > 1 else right_raw.ravel()
+            side_proj = float(np.dot(dir_vec, left_vec))  # >0 слева, <0 справа
+            looming = float(np.clip((rad + 0.8) / max(dist, 0.6), 0.0, 1.5))
 
-        # Калибруем базовый контраст пустого горизонта на первом кадре
-        raw_c_l = float(np.std(left_eye))
-        raw_c_r = float(np.std(right_eye))
-        if self.base_contrast is None:
-            self.base_contrast = 0.5 * (raw_c_l + raw_c_r)
+            if side_proj >= 0:
+                vis_l += looming * (0.4 + 0.6 * side_proj)
+            else:
+                vis_r += looming * (0.4 + 0.6 * (-side_proj))
 
-        # Выделяем только избыточный контраст от препятствий (обнуляем ровный фон)
-        left_obj = max(0.0, raw_c_l - self.base_contrast) * 18.0
-        right_obj = max(0.0, raw_c_r - self.base_contrast) * 18.0
-
-        # Оптический поток (изменение картинки при движении и приближении)
-        left_motion, right_motion = 0.0, 0.0
-        if self.prev_left is not None and self.prev_left.shape == left_eye.shape:
-            left_motion = float(np.mean(np.abs(left_eye - self.prev_left))) * 22.0
-            right_motion = float(np.mean(np.abs(right_eye - self.prev_right))) * 22.0
-
-        self.prev_left = left_eye.copy()
-        self.prev_right = right_eye.copy()
-
-        left_signal = float(np.clip(left_obj + left_motion, 0.0, 1.5))
-        right_signal = float(np.clip(right_obj + right_motion, 0.0, 1.5))
-        return left_signal, right_signal
+        return float(np.clip(vis_l, 0.0, 1.5)), float(np.clip(vis_r, 0.0, 1.5))

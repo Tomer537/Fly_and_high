@@ -1,3 +1,4 @@
+import os
 import time
 import numpy as np
 import mujoco.viewer
@@ -8,6 +9,7 @@ from environment.world import FlyWorld
 from brain.neural_simulator import BANCBrainSimulator
 from sensors.proprioception import ProprioceptionSensor
 from sensors.vision import VisionSensor
+from sensors.olfaction import OlfactionSensor
 from integration.body_to_brain import BodyToBrainEncoder
 from integration.brain_to_body import BrainToBodyDecoder
 
@@ -20,25 +22,30 @@ def main():
     env.sim.mj_model.opt.timestep = cfg.physics_dt
 
     brain = BANCBrainSimulator(cfg, dt=env.dt)
-    proprio = ProprioceptionSensor(body)
+    proprio = ProprioceptionSensor(body, env.sim)
     vision = VisionSensor(body)
+    olfaction = OlfactionSensor(body)
     encoder = BodyToBrainEncoder(brain)
     decoder = BrainToBodyDecoder(brain, body.actuated_dof_objs, body.neutral_action)
 
     walking_dns = [k for k in brain.dn_by_type.keys() if k.startswith(cfg.dn_prefixes)]
-    print(f"[System] Шаг физики dt={env.dt*1000:.2f} мс | Цель: 1.0x Real-Time ({cfg.target_fps:.0f} FPS)")
+    print(f"[System] Режим Real-Time: dt={env.dt*1000:.2f} мс | Цель: 1.00x RT")
+
+    hunger: float = 0.85
+    state: str = "FORAGING"
 
     try:
         env.warmup(cfg.warmup_steps)
 
         with mujoco.viewer.launch_passive(env.sim.mj_model, env.sim.mj_data) as viewer:
             viewer.cam.lookat[:] = env.sim.mj_data.xpos[body.thorax_id]
-            viewer.cam.distance = 8.0
-            viewer.cam.elevation = -30.0
+            viewer.cam.distance = 9.0
+            viewer.cam.elevation = -35.0
             viewer.cam.azimuth = 145.0
 
             step = 0
             vis_lr = (0.0, 0.0)
+            odor_l, odor_r, odor_conc = 0.0, 0.0, 0.0
             frame_interval = 1.0 / cfg.target_fps
             t_start = time.perf_counter()
             t_last_frame = t_start
@@ -46,53 +53,83 @@ def main():
             sim_time_last_log = 0.0
 
             while viewer.is_running():
-                # 1. Проприоцепция на каждом шаге, зрение — раз в 20 мс (50 Гц)
-                leg_angles, leg_vels, leg_loads = proprio.read(env.sim)
-                if step % cfg.vision_every == 0:
-                    vis_lr = vision.read(env.sim)
+                pos = env.sim.mj_data.xpos[body.thorax_id]
 
-                active_dns = walking_dns if step > cfg.dn_start_step else None
+                # 1. Быстрая проприоцепция на каждом шаге; зрение и обоняние — раз в 4 мс
+                leg_angles, leg_vels, leg_loads = proprio.read(env.sim)
+                if step % cfg.sensor_every == 0:
+                    vis_lr = vision.read(env.sim, env.obstacles)
+                    odor_l, odor_r, odor_conc = olfaction.read(env.sim, env.food_sources)
+
+                # 2. Автономная мотивация (голод -> поиск -> еда -> отдых)
+                nearest_food = None
+                nearest_dist = 999.0
+                for food in env.food_sources:
+                    if food["amount"] > 0.05:
+                        d = float(np.linalg.norm(pos[:2] - np.array(food["pos"][:2])))
+                        if d < nearest_dist:
+                            nearest_dist = d
+                            nearest_food = food
+
+                if state == "FORAGING":
+                    hunger = min(1.0, hunger + 0.03 * env.dt)
+                    motivation = float(np.clip(0.55 + 0.45 * hunger + 0.25 * odor_conc, 0.0, 1.1))
+                    if nearest_food is not None and nearest_dist < 1.65 and hunger > 0.25:
+                        state = "FEEDING"
+                elif state == "FEEDING":
+                    motivation = 0.0
+                    if nearest_food is not None and nearest_food["amount"] > 0.05:
+                        nearest_food["amount"] = max(0.0, nearest_food["amount"] - 0.65 * env.dt)
+                        hunger = max(0.0, hunger - 1.1 * env.dt)
+                    if hunger <= 0.05 or nearest_food is None or nearest_food["amount"] <= 0.05:
+                        state = "RESTING"
+                else:
+                    motivation = 0.0
+                    hunger = min(1.0, hunger + 0.25 * env.dt)
+                    if hunger >= 0.60:
+                        state = "FORAGING"
+
+                # 3. Шаг мозга BANC v888
                 I_ext = encoder.encode(
                     leg_angles,
                     leg_vels,
                     leg_loads,
                     vision_lr=vis_lr,
-                    dn_drive_types=active_dns,
+                    olfaction_lr=(odor_l, odor_r),
+                    motivation_drive=motivation,
+                    dn_drive_types=walking_dns,
                 )
+                brain.step(I_ext)
 
-                # 2. Шаг мозга BANC v888
-                for _ in range(cfg.brain_substeps):
-                    brain.step(I_ext)
-
-                # 3. Моторика и физика
-                target_action, _ = decoder.decode(leg_loads=leg_loads)
-                env.step(target_action)
+                # 4. Быстрый шаг физики MuJoCo (без Python-обёрток)
+                target_action, _ = decoder.decode(
+                    leg_loads=leg_loads,
+                    odor_lr=(odor_l, odor_r),
+                    vis_lr=vis_lr,
+                    is_feeding=(state == "FEEDING" or state == "RESTING"),
+                )
+                env.step_fast(target_action)
 
                 now = time.perf_counter()
                 sim_time = (step + 1) * env.dt
 
-                # Если симуляция обгоняет реальное время — выравниваем до 1.0x RT
+                # Выравнивание до 1.0x RT, если симуляция идёт быстрее реального времени
                 if cfg.realtime_cap:
                     ahead = sim_time - (now - t_start)
                     if ahead > 0.001:
                         time.sleep(ahead)
                         now = time.perf_counter()
 
-                # Отрисовка строго 60 кадров/сек по реальным часам
                 if (now - t_last_frame) >= frame_interval:
                     viewer.cam.lookat[:] = env.sim.mj_data.xpos[body.thorax_id]
                     viewer.sync()
                     t_last_frame = now
 
-                # Лог раз в 1.0 секунду реального времени
                 if (now - t_last_log) >= 1.0:
                     rt_factor = (sim_time - sim_time_last_log) / (now - t_last_log)
-                    pos = env.sim.mj_data.xpos[body.thorax_id]
                     print(
-                        f"t={sim_time:5.2f}s | Скорость: {rt_factor:4.2f}x RT | "
-                        f"Спайков: {int(brain.spikes.sum().item()):4d} | "
-                        f"Глаза L/R: {vis_lr[0]:.2f}/{vis_lr[1]:.2f} | "
-                        f"Позиция: [{pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:+.2f}]"
+                        f"t={sim_time:5.2f}s | {rt_factor:4.2f}x RT | [{state:<8}] Голод: {hunger:.2f} | "
+                        f"Запах L/R: {odor_l:.2f}/{odor_r:.2f} | Позиция: [{pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:+.2f}]"
                     )
                     t_last_log = now
                     sim_time_last_log = sim_time
@@ -101,6 +138,7 @@ def main():
     finally:
         env.close()
         print("[System] Симуляция завершена.")
+        os._exit(0)
 
 
 if __name__ == "__main__":
