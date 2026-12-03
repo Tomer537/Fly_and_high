@@ -1,0 +1,14 @@
+[
+project]
+name = "fly_and_high"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "flygym[examples,rl]",
+    "mediapy",
+    "numpy",
+    "torch",
+    "pandas",
+    "pyarrow",
+    "banc",
+]
