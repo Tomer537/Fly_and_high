@@ -1,0 +1,23 @@
+# Виртуальное окружение
+.venv/
+venv/
+env/
+
+# Кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Настройки VS Code
+.vscode/
+
+# Логи и данные
+logs/*
+data/*
+models/*
+!logs/.gitkeep
+!data/.gitkeep
+!models/.gitkeep
+
+# Системный мусор
+.DS_Store
